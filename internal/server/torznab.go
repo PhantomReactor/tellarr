@@ -307,8 +307,21 @@ func (s *Server) writeCaps(w http.ResponseWriter, catKeys []string) {
 // searchChannelDialog runs a Telegram search against one channel and returns
 // enriched media results.
 func (s *Server) searchChannelDialog(dialog *dbm.Dialog, query string, limit int) ([]MediaInfoResult, error) {
-	sessionId := dialog.SessionId
-	t, err := s.getTelegramClient(sessionId)
+	msgs, err := s.fetchChannelMessages(dialog, query, limit)
+	if err != nil {
+		return nil, err
+	}
+	return enrichChannelMessages(dialog, msgs), nil
+}
+
+// fetchChannelMessages returns raw channel messages for a torznab query.
+// An empty query falls back to the channel's latest history: Radarr's
+// indexer test and every *Arr's RSS sync query without a q term, and
+// Telegram's messages.search matches nothing without a term, which made
+// those requests return an empty feed (Radarr: "Query successful, but no
+// results in the configured categories").
+func (s *Server) fetchChannelMessages(dialog *dbm.Dialog, query string, limit int) ([]tg.MessageClass, error) {
+	t, err := s.getTelegramClient(dialog.SessionId)
 	if err != nil {
 		return nil, err
 	}
@@ -316,11 +329,26 @@ func (s *Server) searchChannelDialog(dialog *dbm.Dialog, query string, limit int
 	if limit <= 0 {
 		limit = 50
 	}
-	messages, err := api.MessagesSearch(t.context, &tg.MessagesSearchRequest{
-		Peer: &tg.InputPeerChannel{
-			ChannelID:  dialog.DialogId,
-			AccessHash: dialog.AccessHash,
-		},
+	peer := &tg.InputPeerChannel{
+		ChannelID:  dialog.DialogId,
+		AccessHash: dialog.AccessHash,
+	}
+	if strings.TrimSpace(query) == "" {
+		res, err := api.MessagesGetHistory(t.context, &tg.MessagesGetHistoryRequest{
+			Peer:  peer,
+			Limit: limit,
+		})
+		if err != nil {
+			return nil, err
+		}
+		m, ok := res.(*tg.MessagesChannelMessages)
+		if !ok {
+			return nil, fmt.Errorf("unexpected history response type")
+		}
+		return m.Messages, nil
+	}
+	res, err := api.MessagesSearch(t.context, &tg.MessagesSearchRequest{
+		Peer:   peer,
 		Q:      query,
 		Limit:  limit,
 		Filter: &tg.InputMessagesFilterEmpty{},
@@ -328,12 +356,20 @@ func (s *Server) searchChannelDialog(dialog *dbm.Dialog, query string, limit int
 	if err != nil {
 		return nil, err
 	}
-	res, ok := messages.(*tg.MessagesChannelMessages)
+	m, ok := res.(*tg.MessagesChannelMessages)
 	if !ok {
 		return nil, fmt.Errorf("unexpected search response type")
 	}
+	return m.Messages, nil
+}
+
+// enrichChannelMessages turns raw channel messages into indexable release
+// results: documents become file entries, link-only posts expand into one
+// result per aggregator link so the requester can pick a specific
+// quality/episode (x.tellurl in each magnet pins the exact link).
+func enrichChannelMessages(dialog *dbm.Dialog, msgs []tg.MessageClass) []MediaInfoResult {
 	var out []MediaInfoResult
-	for _, m := range res.Messages {
+	for _, m := range msgs {
 		msg, ok := m.(*tg.Message)
 		if !ok {
 			continue
@@ -343,9 +379,6 @@ func (s *Server) searchChannelDialog(dialog *dbm.Dialog, query string, limit int
 			doc, _ = md.Document.AsNotEmpty()
 		}
 		if doc == nil {
-			// Link-only post: emit one result per aggregator link so the
-			// requester can pick a specific quality/episode. x.tellurl in
-			// each magnet pins the exact link.
 			for _, ref := range providerLinksInMessage(msg) {
 				out = append(out, MediaInfoResult{
 					Name:      ref.Title,
@@ -372,7 +405,7 @@ func (s *Server) searchChannelDialog(dialog *dbm.Dialog, query string, limit int
 			IsTorrent: isTorrent,
 		})
 	}
-	return out, nil
+	return out
 }
 
 // audioExtensions are common (often lossless) audio rip formats. Telegram
