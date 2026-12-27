@@ -614,8 +614,16 @@ func (s *Server) startExternalDownload(ctx context.Context, sessionId, dialogId,
 	} else {
 		id = externalHash(providerURL)
 	}
-	if existing, err := s.downloadRepo.Get(id); err == nil && existing != nil && existing.State == dbm.StateDownloading {
-		return id, existing.Filename, nil
+	if existing, err := s.downloadRepo.Get(id); err == nil && existing != nil {
+		if existing.State == dbm.StateDownloading {
+			return id, existing.Filename, nil
+		}
+		// Re-add of a download we already track (the arrs re-grabbing a
+		// failed release, the same link pasted again): replace whatever the
+		// previous run left behind, or aria2 wedges on "file already
+		// exists ... control file does not exist" for leftovers it cannot
+		// resume. Fresh adds still stay conservative.
+		overwrite = true
 	}
 	if strings.TrimSpace(savePath) == "" {
 		savePath = s.dm.baseDir

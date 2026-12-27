@@ -128,7 +128,11 @@ func (a *Aria2Client) AddURI(ctx context.Context, uri string, opts Aria2Options)
 		o["referer"] = opts.Referer
 	}
 	if opts.AllowOverwrite {
-		o["allow-overwrite"] = true
+		// aria2's JSON-RPC silently ignores boolean option values: sending
+		// allow-overwrite:true (bool) still aborts with "file already
+		// exists ... control file does not exist" (verified against aria2
+		// 1.37). Options must be strings, so pass "true".
+		o["allow-overwrite"] = "true"
 	}
 	slog.Info("aria2.addUri",
 		"uri", uri,

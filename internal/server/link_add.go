@@ -318,8 +318,12 @@ func (s *Server) addMagnetLink(ctx context.Context, mag, nameOverride, category,
 	if hash == "" {
 		id = externalHash(mag)
 	}
-	if existing, err := s.downloadRepo.Get(id); err == nil && existing != nil && existing.State == dbm.StateDownloading {
-		return id, existing.Filename, nil
+	if existing, err := s.downloadRepo.Get(id); err == nil && existing != nil {
+		if existing.State == dbm.StateDownloading {
+			return id, existing.Filename, nil
+		}
+		// Re-add of a known magnet: let aria2 replace the leftover data.
+		overwrite = true
 	}
 	if strings.TrimSpace(savePath) == "" {
 		savePath = s.dm.baseDir

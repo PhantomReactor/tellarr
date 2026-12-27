@@ -785,7 +785,11 @@ func (s *Server) resolveDownloadMedia(sessionId, dialogId, messageId int64) (*tg
 }
 
 // restartExternalDownload resumes an aria2 download; when the gid is stale
-// (daemon restarted) the whole resolve chain runs again.
+// (daemon restarted) the whole resolve chain runs again. Re-resolves always
+// run with allow-overwrite: restart/resume of a paused or errored row
+// replaces whatever the previous run left behind (the restart dialog says
+// partial data is discarded), and aria2 otherwise wedges on "file already
+// exists ... control file does not exist" for unresumable leftovers.
 func (s *Server) restartExternalDownload(row *db.TorrentDownload) (*db.TorrentDownload, error) {
 	aria := NewAria2ClientFromEnv()
 	if !aria.Configured() {
@@ -800,6 +804,16 @@ func (s *Server) restartExternalDownload(row *db.TorrentDownload) (*db.TorrentDo
 			return row, nil
 		}
 		slog.Debug("aria2 unpause failed, will re-resolve", "gid", row.RemoteGid, "err", err)
+		// The old job is errored or gone: drop it from the daemon and
+		// detach it from the row right away so the status poller cannot
+		// resurrect its stale error into the row mid-re-resolve.
+		rctx, rcancel := context.WithTimeout(context.Background(), 15*time.Second)
+		if rerr := aria.Remove(rctx, row.RemoteGid); rerr != nil && !IsGidNotFound(rerr) {
+			slog.Warn("aria2 remove of stale job failed", "gid", row.RemoteGid, "err", rerr)
+		}
+		rcancel()
+		_ = s.downloadRepo.SetRemoteGid(row.ID, "")
+		row.RemoteGid = ""
 	}
 	if row.DialogId == 0 || row.MessageId == 0 {
 		// Raw pasted URL without a Telegram backing: only the stored link
