@@ -803,7 +803,9 @@ func (s *Server) restartExternalDownload(row *db.TorrentDownload) (*db.TorrentDo
 	}
 	if row.DialogId == 0 || row.MessageId == 0 {
 		// Raw pasted URL without a Telegram backing: only the stored link
-		// can be retried.
+		// can be retried. allow-overwrite on the re-resolve: the row is
+		// paused or errored, so any leftover output file is stale data the
+		// restart dialog says is discarded.
 		if row.SourceURL == "" {
 			return nil, fmt.Errorf("cannot re-resolve external download %s", row.ID)
 		}
@@ -812,7 +814,7 @@ func (s *Server) restartExternalDownload(row *db.TorrentDownload) (*db.TorrentDo
 			dir = s.dm.baseDir
 		}
 		_ = s.downloadRepo.SetState(row.ID, db.StateDownloading)
-		go s.runExternalDownload(context.Background(), row.ID, row.SourceURL, dir, row.Filename)
+		go s.runExternalDownload(context.Background(), row.ID, row.SourceURL, dir, row.Filename, true)
 		return row, nil
 	}
 	dialog, err := s.dialogRepo.GetDialogsByDialogId(row.DialogId)
@@ -842,7 +844,7 @@ func (s *Server) restartExternalDownload(row *db.TorrentDownload) (*db.TorrentDo
 		dir = s.dm.baseDir
 	}
 	_ = s.downloadRepo.SetState(row.ID, db.StateDownloading)
-	go s.runExternalDownload(context.Background(), row.ID, targetURL, dir, row.Filename)
+	go s.runExternalDownload(context.Background(), row.ID, targetURL, dir, row.Filename, true)
 	return row, nil
 }
 

@@ -503,10 +503,10 @@ func (s *Server) addTorrentFromURL(ctx context.Context, raw, category, savePath 
 		// Anything else a client pastes (provider pages, magnets, .torrent
 		// URLs, telegra.ph posts, direct files) goes through the universal
 		// dispatcher.
-		_, _, err := s.addAnyLink(ctx, raw, "", category, savePath)
+		_, _, err := s.addAnyLink(ctx, raw, "", category, savePath, false)
 		return err
 	}
-	_, _, err := s.addTellarrRef(ctx, raw, dialogId, messageId, isTorrent, category, savePath)
+	_, _, err := s.addTellarrRef(ctx, raw, dialogId, messageId, isTorrent, category, savePath, false)
 	return err
 }
 
@@ -515,7 +515,7 @@ func (s *Server) addTorrentFromURL(ctx context.Context, raw, category, savePath 
 // Message media streams via our Telegram downloader; link-only posts resolve
 // their aggregator URL through aria2; genuine .torrent documents are handed
 // to the real qBittorrent.
-func (s *Server) addTellarrRef(ctx context.Context, raw string, dialogId, messageId int64, isTorrent bool, category, savePath string) (string, string, error) {
+func (s *Server) addTellarrRef(ctx context.Context, raw string, dialogId, messageId int64, isTorrent bool, category, savePath string, overwrite bool) (string, string, error) {
 	dialog, err := s.dialogRepo.GetDialogsByDialogId(dialogId)
 	if err != nil || dialog == nil {
 		return "", "", fmt.Errorf("dialog %d not found", dialogId)
@@ -542,7 +542,7 @@ func (s *Server) addTellarrRef(ctx context.Context, raw string, dialogId, messag
 			}
 			told = urls[0]
 		}
-		return s.startExternalDownload(ctx, dialog.SessionId, dialogId, messageId, msg, told, category, savePath, "")
+		return s.startExternalDownload(ctx, dialog.SessionId, dialogId, messageId, msg, told, category, savePath, "", overwrite)
 
 	case isTorrent:
 		// Real torrent file: pull bytes and hand off to the genuine client.
@@ -606,7 +606,7 @@ func externalHash(rawURL string) string {
 // startExternalDownload records an aria2-backed download row immediately and
 // resolves + hands off the link in the background so qBittorrent gets a fast
 // "Ok." response. nameOverride (optional) pins the saved filename.
-func (s *Server) startExternalDownload(ctx context.Context, sessionId, dialogId, messageId int64, msg *tg.Message, providerURL, category, savePath, nameOverride string) (string, string, error) {
+func (s *Server) startExternalDownload(ctx context.Context, sessionId, dialogId, messageId int64, msg *tg.Message, providerURL, category, savePath, nameOverride string, overwrite bool) (string, string, error) {
 	title := firstNonEmpty(strings.TrimSpace(nameOverride), titleForLink(msg, providerURL))
 	var id string
 	if dialogId != 0 || messageId != 0 {
@@ -638,14 +638,16 @@ func (s *Server) startExternalDownload(ctx context.Context, sessionId, dialogId,
 	if err := s.downloadRepo.Create(row); err != nil {
 		return "", "", err
 	}
-	go s.runExternalDownload(context.Background(), id, providerURL, savePath, strings.TrimSpace(nameOverride))
+	go s.runExternalDownload(context.Background(), id, providerURL, savePath, strings.TrimSpace(nameOverride), overwrite)
 	return id, title, nil
 }
 
 // runExternalDownload turns the stored link into an aria2 job. Known
 // aggregator pages are resolved into direct URLs first; everything else
 // goes to aria2 as-is (direct files and magnets are native addUri inputs).
-func (s *Server) runExternalDownload(ctx context.Context, id, providerURL, dir, nameOverride string) {
+// Overwrite passes aria2 allow-overwrite so a leftover output file is
+// replaced instead of aborting the add.
+func (s *Server) runExternalDownload(ctx context.Context, id, providerURL, dir, nameOverride string, overwrite bool) {
 	var (
 		finalURL string
 		headers  map[string]string
@@ -681,9 +683,27 @@ func (s *Server) runExternalDownload(ctx context.Context, id, providerURL, dir, 
 		slog.Warn("download save path outside download root, snapping to root", "requested", dir, "root", s.dm.baseDir)
 		dir = s.dm.baseDir
 	}
-	opts := Aria2Options{Dir: dir, Out: name}
+	opts := Aria2Options{Dir: dir, Out: name, AllowOverwrite: overwrite}
 	for k, v := range headers {
 		opts.Headers = append(opts.Headers, k+": "+v)
+	}
+
+	contentPath := filepath.Join(dir, name)
+	if !overwrite {
+		if orphan, diskSize := staleAria2Orphan(contentPath, size); orphan {
+			// aria2 aborts the whole add with "file already exists ... but
+			// a control file does not exist" when a killed run left the
+			// output behind unresumable. That partial data can never be
+			// resumed, so drop it and let the fresh download proceed — the
+			// arrs re-grabbing a failed release must not wedge on this.
+			// Complete-looking files are left for aria2's refusal so they
+			// stay visible.
+			if err := os.Remove(contentPath); err != nil && !os.IsNotExist(err) {
+				slog.Warn("could not remove stale aria2 leftover", "path", contentPath, "err", err)
+			} else {
+				slog.Info("removed stale aria2 leftover", "path", contentPath, "expected", size, "found", diskSize)
+			}
+		}
 	}
 
 	aria := NewAria2ClientFromEnv()
@@ -693,7 +713,6 @@ func (s *Server) runExternalDownload(ctx context.Context, id, providerURL, dir, 
 		_ = s.downloadRepo.UpdateProgress(id, 0, dbm.StateError, err.Error())
 		return
 	}
-	contentPath := filepath.Join(dir, name)
 	if err := s.downloadRepo.UpdateAriaProgress(id, 0, size, dbm.StateDownloading, contentPath, name, ""); err != nil {
 		slog.Error("failed to persist aria2 download", "id", id, "err", err)
 	}
@@ -710,6 +729,26 @@ func sanitizeExternalFilename(name string) string {
 		name = "download.bin"
 	}
 	return name
+}
+
+// staleAria2Orphan reports whether path holds unresumable aria2 leftover
+// data: the file exists, its .aria2 control file does not, and the size on
+// disk does not match the expected total (unknown totals are never treated
+// as orphans). Such a file makes aria2.cancel the add with "file already
+// exists ... but a control file does not exist"; it can never be resumed,
+// so the caller deletes it before re-adding.
+func staleAria2Orphan(path string, expectedSize int64) (orphan bool, diskSize int64) {
+	st, err := os.Stat(path)
+	if err != nil || st.IsDir() {
+		return false, 0
+	}
+	if _, err := os.Stat(path + ".aria2"); err == nil {
+		return false, st.Size() // control file present: resumable
+	}
+	if expectedSize <= 0 {
+		return false, st.Size()
+	}
+	return st.Size() != expectedSize, st.Size()
 }
 
 // bencodeSpan returns the full raw encoding of the first bencoded value in

@@ -393,7 +393,7 @@ func (s *Server) Download(w http.ResponseWriter, r *http.Request) {
 
 	// Any other supported link (provider pages, magnets, .torrent URLs,
 	// telegra.ph posts, direct files).
-	id, name, err := s.addAnyLink(r.Context(), downloadLink, filename, "", "")
+	id, name, err := s.addAnyLink(r.Context(), downloadLink, filename, "", "", false)
 	if err != nil {
 		models.NewResponse(w, &models.Response{Message: "unsupported download link: " + err.Error()}, http.StatusBadRequest)
 		return

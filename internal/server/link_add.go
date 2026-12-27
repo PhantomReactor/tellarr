@@ -125,8 +125,10 @@ func validTgUsername(s string) bool {
 }
 
 // addAnyLink routes any supported link onto the right download engine and
-// returns the created row id plus display filename.
-func (s *Server) addAnyLink(ctx context.Context, raw, nameOverride, category, savePath string) (string, string, error) {
+// returns the created row id plus display filename. Overwrite lets the
+// caller (the add-form checkbox) force aria2 to replace an existing output
+// file instead of refusing when no .aria2 control file remains.
+func (s *Server) addAnyLink(ctx context.Context, raw, nameOverride, category, savePath string, overwrite bool) (string, string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return "", "", fmt.Errorf("empty link")
@@ -134,22 +136,22 @@ func (s *Server) addAnyLink(ctx context.Context, raw, nameOverride, category, sa
 
 	// Our own torznab-generated refs keep their Telegram-backed semantics.
 	if d, m, isTor, ok := s.isOwnRef(raw); ok {
-		return s.addTellarrRef(ctx, raw, d, m, isTor, category, savePath)
+		return s.addTellarrRef(ctx, raw, d, m, isTor, category, savePath, overwrite)
 	}
 	if ref, ok := parseTgLink(raw); ok {
 		return s.addTelegramDownload(ctx, ref, nameOverride, category, savePath)
 	}
 	if strings.HasPrefix(strings.ToLower(raw), "magnet:") {
-		return s.addMagnetLink(ctx, raw, nameOverride, category, savePath)
+		return s.addMagnetLink(ctx, raw, nameOverride, category, savePath, overwrite)
 	}
 	if looksLikeTorrentURL(raw) {
 		return s.addTorrentLink(ctx, raw, nameOverride, category, savePath)
 	}
 	if linkresolver.Name(raw) != "" || linkresolver.LooksLikeFileURL(raw) {
-		return s.startExternalDownload(ctx, 0, 0, 0, nil, raw, category, savePath, nameOverride)
+		return s.startExternalDownload(ctx, 0, 0, 0, nil, raw, category, savePath, nameOverride, overwrite)
 	}
 	// Unknown web page: scrape it for downloadable targets before giving up.
-	return s.addScrapedPage(ctx, raw, nameOverride, category, savePath)
+	return s.addScrapedPage(ctx, raw, nameOverride, category, savePath, overwrite)
 }
 
 func looksLikeTorrentURL(raw string) bool {
@@ -286,7 +288,7 @@ func remoteRowID(hash string, dialogId, messageId int64, filename string) string
 // addMagnetLink hands a real magnet URI to a BitTorrent backend: the genuine
 // qBittorrent instance when configured, else aria2 (which ingests magnets
 // natively). Rows are keyed by infohash so live status matches back.
-func (s *Server) addMagnetLink(ctx context.Context, mag, nameOverride, category, savePath string) (string, string, error) {
+func (s *Server) addMagnetLink(ctx context.Context, mag, nameOverride, category, savePath string, overwrite bool) (string, string, error) {
 	hash := magnetInfoHash(mag)
 	name := firstNonEmpty(nameOverride, magnetDisplayName(mag))
 	if name == "" {
@@ -340,7 +342,7 @@ func (s *Server) addMagnetLink(ctx context.Context, mag, nameOverride, category,
 	go func() {
 		bg, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
-		gid, gerr := aria.AddURI(bg, mag, Aria2Options{Dir: savePath})
+		gid, gerr := aria.AddURI(bg, mag, Aria2Options{Dir: savePath, AllowOverwrite: overwrite})
 		if gerr != nil {
 			slog.Error("aria2 magnet add failed", "err", gerr)
 			_ = s.downloadRepo.UpdateProgress(id, 0, dbm.StateError, gerr.Error())
@@ -396,7 +398,7 @@ func (s *Server) addTorrentLink(ctx context.Context, raw, nameOverride, category
 
 // addScrapedPage handles telegra.ph/graph.org posts and unknown web pages:
 // extract downloadable targets and route the best one onward.
-func (s *Server) addScrapedPage(ctx context.Context, pageURL, nameOverride, category, savePath string) (string, string, error) {
+func (s *Server) addScrapedPage(ctx context.Context, pageURL, nameOverride, category, savePath string, overwrite bool) (string, string, error) {
 	scrapeCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	targets, err := linkresolver.ScrapeTargets(scrapeCtx, pageURL)
 	cancel()
@@ -410,11 +412,11 @@ func (s *Server) addScrapedPage(ctx context.Context, pageURL, nameOverride, cate
 	slog.Info("scraped page target picked", "page", pageURL, "kind", pick.Kind, "url", pick.URL)
 	switch pick.Kind {
 	case linkresolver.TargetProvider, linkresolver.TargetFile:
-		return s.startExternalDownload(ctx, 0, 0, 0, nil, pick.URL, category, savePath, nameOverride)
+		return s.startExternalDownload(ctx, 0, 0, 0, nil, pick.URL, category, savePath, nameOverride, overwrite)
 	case linkresolver.TargetTorrent:
 		return s.addTorrentLink(ctx, pick.URL, nameOverride, category, savePath)
 	case linkresolver.TargetMagnet:
-		return s.addMagnetLink(ctx, pick.URL, nameOverride, category, savePath)
+		return s.addMagnetLink(ctx, pick.URL, nameOverride, category, savePath, overwrite)
 	}
 	return "", "", fmt.Errorf("no downloadable links found on page")
 }

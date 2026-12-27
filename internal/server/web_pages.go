@@ -436,7 +436,7 @@ func (s *Server) webDownloadAdd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	id, name, err := s.addAnyLink(r.Context(), link, filename, category, "")
+	id, name, err := s.addAnyLink(r.Context(), link, filename, category, "", r.FormValue("overwrite") == "on" || r.FormValue("overwrite") == "true")
 	if err != nil {
 		slog.Warn("add download rejected", "link", link, "err", err)
 		redirectFlash(w, r, "/ui/downloads", "", flashErrText(err))

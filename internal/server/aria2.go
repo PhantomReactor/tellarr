@@ -106,6 +106,11 @@ type Aria2Options struct {
 	Out     string
 	Headers []string // raw "Key: Value" entries
 	Referer string
+	// AllowOverwrite passes aria2's allow-overwrite=true: without a control
+	// file, an existing output file is truncated and downloaded again
+	// instead of erroring ("file already exists ... control file does not
+	// exist"). With a control file present aria2 resumes as usual.
+	AllowOverwrite bool
 }
 
 func (a *Aria2Client) AddURI(ctx context.Context, uri string, opts Aria2Options) (string, error) {
@@ -122,12 +127,16 @@ func (a *Aria2Client) AddURI(ctx context.Context, uri string, opts Aria2Options)
 	if opts.Referer != "" {
 		o["referer"] = opts.Referer
 	}
+	if opts.AllowOverwrite {
+		o["allow-overwrite"] = true
+	}
 	slog.Info("aria2.addUri",
 		"uri", uri,
 		"dir", opts.Dir,
 		"out", opts.Out,
 		"headers", len(opts.Headers),
 		"referer", opts.Referer,
+		"allow-overwrite", opts.AllowOverwrite,
 	)
 	res, err := a.call(ctx, "aria2.addUri", []string{uri}, o)
 	if err != nil {
