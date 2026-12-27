@@ -2,6 +2,7 @@ package linkresolver
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -261,6 +262,55 @@ func TestPickBestSkipsTelegram(t *testing.T) {
 	best := pickBest(cands)
 	if best == nil || best.url != "https://x.com/a.mp4" {
 		t.Fatalf("wrong best: %+v", best)
+	}
+}
+
+// Regression for the live status=403 on gdflix.vip file pages: the page
+// carries a commented-out dead relay link directly before the real R2
+// anchor; extraction glued the comment onto the next anchor, stealing its
+// label and hiding the real file. Separately, the ad-server candidate
+// answers the probe with 403 text/plain (what aria2 aborts on) and must
+// lose to the real file; the file reports its size via a 206 Content-Range.
+func TestResolveGDFlixCommentTrapAnd403Ad(t *testing.T) {
+	t.Setenv("GDFLIX_HOSTS", "127.0.0.1")
+	const total = int64(9836197822)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/file/show", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`<!-- MGT AREA -->
+<!-- <a href="` + srvURL + `/dead-relay?url=https://pub-x.r2.dev/obj">CLOUD DOWNLOAD [R2]</a> -->
+<a href="` + srvURL + `/r2.dev/2cddfc520df6e32beb4fe9dc3a2fc481?token=17983" target="_blank" 
+   class="btn btn-outline-success" data-mdb-ripple-init
+   style="margin:4px 1px;">
+    <i class="fas fa-link"></i><b> CLOUD DOWNLOAD [R2]</b>
+</a>
+<a href="` + srvURL + `/ad-click">Telegram File</a>`))
+	})
+	mux.HandleFunc("/ad-click", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "blocked", http.StatusForbidden)
+	})
+	mux.HandleFunc("/r2.dev/2cddfc520df6e32beb4fe9dc3a2fc481", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/x-matroska")
+		w.Header().Set("Content-Disposition", `attachment; filename*=UTF-8''Show.S01E01.2160p.WEB-DL.mkv`)
+		w.Header().Set("Content-Range", "bytes 0-1023/"+fmt.Sprint(total))
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write(make([]byte, 1024))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	srvURL = srv.URL
+
+	res, err := Resolve(context.Background(), srv.URL+"/file/show")
+	if err != nil {
+		t.Fatalf("resolve failed: %v", err)
+	}
+	if res.URL != srv.URL+"/r2.dev/2cddfc520df6e32beb4fe9dc3a2fc481?token=17983" {
+		t.Fatalf("expected direct R2 file, got %s", res.URL)
+	}
+	if res.Size != total {
+		t.Fatalf("expected size %d from Content-Range, got %d", total, res.Size)
+	}
+	if res.Filename != "Show.S01E01.2160p.WEB-DL.mkv" {
+		t.Fatalf("unexpected filename %q", res.Filename)
 	}
 }
 

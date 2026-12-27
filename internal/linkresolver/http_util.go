@@ -3,6 +3,7 @@ package linkresolver
 import (
 	"context"
 	"fmt"
+	"html"
 	"io"
 	"mime"
 	"net/http"
@@ -160,7 +161,7 @@ func jsonURLs(body string) []string {
 	var out []string
 	seen := map[string]bool{}
 	for _, m := range jsonStrRe.FindAllStringSubmatch(body, -1) {
-		v := strings.TrimSpace(m[1])
+		v := strings.TrimSpace(html.UnescapeString(m[1]))
 		if strings.HasPrefix(v, "http") && !seen[v] {
 			seen[v] = true
 			out = append(out, v)
@@ -171,11 +172,18 @@ func jsonURLs(body string) []string {
 
 var jsonStrRe = regexp.MustCompile(`"(?:[^"\\]|\\.)*"\s*:\s*"((?:https?://)[^"]+)"`)
 
+// contentRangeRe captures start-end/total from a 206 Content-Range header.
+var contentRangeRe = regexp.MustCompile(`bytes\s+\d+-\d+/(\d+|\*)`)
+
 // probeResult is what probeDownload learns about a candidate URL.
 type probeResult struct {
 	ContentType string // content type with any charset/parameter stripped
 	Filename    string // filename from Content-Disposition, "" when absent
 	Size        int64  // full or partial entity length, 0 when unknown
+	// Status is the final HTTP status code after redirects. Non-2xx
+	// responses mean the downloader (aria2) would abort here — a 403 with
+	// a small text/plain body must not masquerade as a usable candidate.
+	Status int
 	// FinalURL is the request URL after the client followed every
 	// redirect; it differs from the probed URL when the host redirects.
 	FinalURL string
@@ -205,7 +213,15 @@ func probeDownload(ctx context.Context, rawURL string) (*probeResult, error) {
 	defer resp.Body.Close()
 	io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 
-	res := &probeResult{Size: resp.ContentLength, FinalURL: resp.Request.URL.String()}
+	res := &probeResult{Size: resp.ContentLength, FinalURL: resp.Request.URL.String(), Status: resp.StatusCode}
+	if resp.StatusCode == http.StatusPartialContent {
+		// ContentLength on a 206 is the range slice length, not the file
+		// size; the total lives in Content-Range ("bytes 0-1023/12345").
+		res.Size = 0
+		if m := contentRangeRe.FindStringSubmatch(resp.Header.Get("Content-Range")); m != nil && m[1] != "*" {
+			fmt.Sscanf(m[1], "%d", &res.Size)
+		}
+	}
 	if v, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type")); err == nil {
 		res.ContentType = strings.TrimSpace(v)
 	}
@@ -230,19 +246,27 @@ func probeVerified(ctx context.Context, rawURL string, depth int) (*probeResult,
 	if err != nil {
 		return nil, err
 	}
+	if res.Status < 200 || res.Status >= 300 {
+		// Error status: exactly what aria2 would abort on.
+		return res, errUnusable
+	}
 	if !isHTMLContentType(res.ContentType) {
 		return res, nil
 	}
 	if depth < maxProbeDepth {
 		if u, ok := interstitialTarget(res.FinalURL); ok {
-			if inner, err := probeVerified(ctx, u, depth+1); err == nil && !isHTMLContentType(inner.ContentType) {
+			if inner, err := probeVerified(ctx, u, depth+1); err == nil {
 				inner.Resolved = u
 				return inner, nil
 			}
 		}
 	}
-	return res, nil
+	return res, errUnusable
 }
+
+// errUnusable marks a probe response the downloader would reject (error
+// status or HTML interstitial without a resolvable target).
+var errUnusable = fmt.Errorf("probe: response not a direct file")
 
 // interstitialTarget extracts the real download URL an HTML relay page
 // wraps. The known pattern hands the target over in a url=... query
@@ -284,9 +308,9 @@ func pickProbed(ctx context.Context, cands []candidate) (*candidate, *probeResul
 			return nil, nil
 		}
 		res, err := probeVerified(ctx, best.url, 0)
-		if err != nil || isHTMLContentType(res.ContentType) {
-			// Unreachable or HTML relay without a usable target: drop and
-			// consider the next best candidate.
+		if err != nil || isHTMLContentType(res.ContentType) || res.Status < 200 || res.Status >= 300 {
+			// Unreachable, error status, or HTML relay without a usable
+			// target: drop and consider the next best candidate.
 			working = removeCand(working, best.url)
 			continue
 		}

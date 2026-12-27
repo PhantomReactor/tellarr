@@ -101,6 +101,7 @@ var driveHintRe = regexp.MustCompile(`(?i)(?:drive|download|direct|instant|serve
 func gdflixIntermediateLinks(baseURL, html string) []string {
 	var out []string
 	seen := map[string]bool{}
+	html = commentRe.ReplaceAllString(html, "")
 	for _, m := range anchorRe.FindAllStringSubmatch(html, -1) {
 		u := absURL(baseURL, m[1])
 		if u == "" || seen[u] || !strings.Contains(u, "http") {

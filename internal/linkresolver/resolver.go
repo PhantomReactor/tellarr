@@ -7,6 +7,7 @@ package linkresolver
 import (
 	"context"
 	"fmt"
+	"html"
 	"net/http"
 	"net/url"
 	"os"
@@ -119,6 +120,10 @@ func Resolve(ctx context.Context, rawURL string) (*Result, error) {
 
 var (
 	anchorRe = regexp.MustCompile(`(?is)<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>`)
+	// commentRe strips HTML comments; commented-out code blocks routinely
+	// contain dead links that would otherwise glue onto the next real
+	// anchor and steal its label (observed on GDFlix R2 buttons).
+	commentRe = regexp.MustCompile(`(?s)<!--.*?-->`)
 	jsURLRes = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)(?:window\.)?location(?:\.href)?\s*=\s*["']([^"']+)["']`),
 		regexp.MustCompile(`(?i)window\.open\(\s*["']([^"']+)["']`),
@@ -129,7 +134,9 @@ var (
 	}
 	titleRe    = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 	tagRe      = regexp.MustCompile(`(?s)<[^>]*>`)
-	sizeRe     = regexp.MustCompile(`(?i)(\d+(?:[.,]\d+)?)\s*(gb|mb|kb)`)
+	// Group 3 optionally captures a bitrate suffix ("/s", "ps", "it/s");
+	// matches carrying it are skipped in ParseSize (RE2 has no lookahead).
+	sizeRe     = regexp.MustCompile(`(?i)(\d+(?:[.,]\d+)?)\s*(gi?b|mi?b|ki?b)(\s*(?:/s|ps\b|it/s))?`)
 	inputRe    = regexp.MustCompile(`(?is)<input\b[^>]*name\s*=\s*["']([^"']+)["'][^>]*value\s*=\s*["']([^"']*)["']`)
 	inputRevRe = regexp.MustCompile(`(?is)<input\b[^>]*value\s*=\s*["']([^"']*)["'][^>]*name\s*=\s*["']([^"']+)["']`)
 )
@@ -146,7 +153,7 @@ func stripTags(s string) string {
 }
 
 func absURL(base, ref string) string {
-	ref = strings.TrimSpace(stripTags(ref))
+	ref = strings.TrimSpace(stripTags(html.UnescapeString(ref)))
 	if ref == "" || strings.HasPrefix(ref, "#") ||
 		strings.HasPrefix(ref, "javascript:") || strings.HasPrefix(ref, "data:") ||
 		strings.HasPrefix(ref, "mailto:") {
@@ -164,24 +171,31 @@ func absURL(base, ref string) string {
 }
 
 // ParseSize extracts a byte size embedded in arbitrary text such as
-// "1.4 GB", "700MB" or "2,5Gb"; returns 0 when no size is present.
+// "1.4 GB", "700MB", "2,5Gb" or "9.16 GiB"; returns 0 when no size is
+// present. Bitrate values ("21.3 Mb/s", "128 kbps") are not sizes and are
+// skipped so media-info cards report the file size, not the bitrate.
 func ParseSize(label string) int64 {
-	m := sizeRe.FindStringSubmatch(label)
-	if m == nil {
-		return 0
+	for _, m := range sizeRe.FindAllStringSubmatch(label, -1) {
+		if m[3] != "" {
+			// Bitrate ("21.3 Mb/s", "128 kbps"): not a file size.
+			continue
+		}
+		var mult float64
+		// "GiB"/"MiB"/"KiB" spellings share the (historically binary)
+		// GB/MB/KB multipliers; media-info cards report sizes that way.
+		switch strings.TrimSuffix(strings.TrimSuffix(strings.ToUpper(m[2]), "B"), "I") {
+		case "G":
+			mult = 1 << 30
+		case "M":
+			mult = 1 << 20
+		case "K":
+			mult = 1 << 10
+		}
+		var n float64
+		fmt.Sscanf(strings.ReplaceAll(m[1], ",", "."), "%f", &n)
+		return int64(n * mult)
 	}
-	var mult float64
-	switch strings.ToUpper(m[2]) {
-	case "GB":
-		mult = 1 << 30
-	case "MB":
-		mult = 1 << 20
-	case "KB":
-		mult = 1 << 10
-	}
-	var n float64
-	fmt.Sscanf(strings.ReplaceAll(m[1], ",", "."), "%f", &n)
-	return int64(n * mult)
+	return 0
 }
 
 var (
@@ -248,6 +262,10 @@ func scoreCandidate(c candidate) int {
 		strings.Contains(u, "s3.amazonaws.com"):
 		// Signed object-storage links: no file extension but direct files.
 		score = 95
+	case strings.Contains(u, "r2.dev/"):
+		// Cloudflare R2 public-bucket links (pub-<id>.r2.dev/<obj>?token=):
+		// tokenized, extensionless, but direct files.
+		score = 95
 	case isDownloadHost(host):
 		score = 85
 	case hasExt(u, archExt):
@@ -288,6 +306,7 @@ func extractCandidates(baseURL, html string) []candidate {
 		size := ParseSize(label)
 		out = append(out, candidate{url: u, label: stripTags(label), size: size})
 	}
+	html = commentRe.ReplaceAllString(html, "")
 	for _, m := range anchorRe.FindAllStringSubmatch(html, -1) {
 		add(m[1], m[2])
 	}

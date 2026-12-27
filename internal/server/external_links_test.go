@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/gotd/td/tg"
+	"tellarr/internal/linkresolver"
 )
 
 func TestProviderLinksInMessageMultiQuality(t *testing.T) {
@@ -151,6 +152,25 @@ func TestExternalHashStable(t *testing.T) {
 }
 
 func TestGuessSizeFromTitleAndMessage(t *testing.T) {
+	gib := float64(1 << 30)
+	sizes := []struct {
+		text string
+		want int64
+	}{
+		{"Movie 2024 1.4GB", int64(1.4 * gib)},
+		{"File Size: 9.16 GiB", int64(9.16 * gib)},
+		{"700MB", 700 << 20},
+		{"2,5Gb", int64(2.5 * gib)},
+		{"Overall Bitrate: 21.3 Mb/s", 0},
+		{"128 kbps", 0},
+		{"10 Mbit/s", 0},
+		{"Overall Bitrate: 21.3 Mb/s\nFile Size: 9.16 GiB", int64(9.16 * gib)},
+	}
+	for _, s := range sizes {
+		if got := linkresolver.ParseSize(s.text); got != s.want {
+			t.Errorf("ParseSize(%q) = %d, want %d", s.text, got, s.want)
+		}
+	}
 	perLink := &tg.Message{
 		Message: "Movie Name 2024\n" +
 			"480p HDRip 1.4GB => https://gdflix.top/file/abc1\n" +
@@ -160,7 +180,6 @@ func TestGuessSizeFromTitleAndMessage(t *testing.T) {
 	if len(links) != 2 {
 		t.Fatalf("expected 2 links, got %d", len(links))
 	}
-	gib := float64(1 << 30)
 	want := int64(1.4 * gib)
 	if got := guessSize(perLink, links[0].Title); got < want-(1<<20) || got > want+(1<<20) {
 		t.Errorf("link0 size = %d, want ~%d", got, want)
@@ -181,5 +200,22 @@ func TestGuessSizeFromTitleAndMessage(t *testing.T) {
 	}
 	if guessSize(nil, "") != 0 {
 		t.Error("nil message with empty title should yield 0")
+	}
+	// Radarr regression: a media-info card above the release line. The
+	// bitrate must never be reported as the size; the card's GiB size (or
+	// the [9.16 GB] on the release line) must win.
+	card := &tg.Message{Message: "File Size: 9.16 GiB\n" +
+		"Quality: 2160p AMZN WEB-DL DV HDR10+\n" +
+		"Overall Bitrate: 21.3 Mb/s\n" +
+		"Movie.Name.S01E01.2160p.AMZN.WEB-DL.H.265.mkv [9.16 GB]\n" +
+		"https://gdflix.vip/file/TZZ6lV8NyTJwaf2"}
+	links = providerLinksInMessage(card)
+	if len(links) != 1 {
+		t.Fatalf("expected 1 link, got %d", len(links))
+	}
+	got = guessSize(card, links[0].Title)
+	want = int64(9.16 * gib)
+	if got < want-(1<<20) || got > want+(1<<20) {
+		t.Errorf("card message size = %d, want ~%d", got, want)
 	}
 }
